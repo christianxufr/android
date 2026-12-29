@@ -55,6 +55,7 @@ import com.x8bit.bitwarden.data.platform.manager.util.toTotpDataOrNull
 import com.x8bit.bitwarden.data.platform.repository.EnvironmentRepository
 import com.x8bit.bitwarden.data.platform.repository.SettingsRepository
 import com.x8bit.bitwarden.data.platform.repository.model.UriMatchType
+import com.x8bit.bitwarden.data.platform.repository.util.resolveDefaultItemOwnership
 import com.x8bit.bitwarden.data.tools.generator.repository.GeneratorRepository
 import com.x8bit.bitwarden.data.tools.generator.repository.model.GeneratorResult
 import com.x8bit.bitwarden.data.vault.manager.model.GetCipherResult
@@ -1136,7 +1137,7 @@ class VaultAddEditViewModel @AssistedInject constructor(
     private fun handleOwnershipTextInputChange(
         action: VaultAddEditAction.Common.OwnershipChange,
     ) {
-        updateCommonContent { commonContent ->
+        updateCommonContent(markOwnershipModified = true) { commonContent ->
             commonContent.copy(selectedOwnerId = action.ownerId)
         }
     }
@@ -1156,7 +1157,7 @@ class VaultAddEditViewModel @AssistedInject constructor(
     private fun handleCollectionSelect(
         action: VaultAddEditAction.Common.CollectionSelect,
     ) {
-        updateCommonContent { currentCommonContentState ->
+        updateCommonContent(markOwnershipModified = true) { currentCommonContentState ->
             currentCommonContentState.copy(
                 selectedOwnerId = currentCommonContentState.selectedOwner?.id,
                 availableOwners = currentCommonContentState
@@ -2192,14 +2193,14 @@ class VaultAddEditViewModel @AssistedInject constructor(
         if (action.isEnabled == state.isVfo1FoundationEnabled) return
         mutableStateFlow.update { it.copy(isVfo1FoundationEnabled = action.isEnabled) }
 
-        val vaultData = vaultRepository.vaultDataStateFlow.value.data ?: return
+        val vaultDataState = vaultRepository.vaultDataStateFlow.value
+        val vaultData = vaultDataState.data ?: return
         viewModelScope.launch {
             sendAction(
-                VaultAddEditAction.Internal.DetermineContentStateResultReceive(
-                    vaultAddEditState = state.determineContentState(
-                        vaultData = vaultData,
-                        userData = authRepository.userStateFlow.value,
-                    ),
+                state.determineContentState(
+                    vaultData = vaultData,
+                    userData = authRepository.userStateFlow.value,
+                    isVaultDataLoaded = vaultDataState is DataState.Loaded,
                 ),
             )
         }
@@ -2210,14 +2211,14 @@ class VaultAddEditViewModel @AssistedInject constructor(
     ) {
         if (action.isEnabled == state.isDesktopAutoTypeEnabled) return
         mutableStateFlow.update { it.copy(isDesktopAutoTypeEnabled = action.isEnabled) }
-        val vaultData = vaultRepository.vaultDataStateFlow.value.data ?: return
+        val vaultDataState = vaultRepository.vaultDataStateFlow.value
+        val vaultData = vaultDataState.data ?: return
         viewModelScope.launch {
             sendAction(
-                VaultAddEditAction.Internal.DetermineContentStateResultReceive(
-                    vaultAddEditState = state.determineContentState(
-                        vaultData = vaultData,
-                        userData = authRepository.userStateFlow.value,
-                    ),
+                state.determineContentState(
+                    vaultData = vaultData,
+                    userData = authRepository.userStateFlow.value,
+                    isVaultDataLoaded = vaultDataState is DataState.Loaded,
                 ),
             )
         }
@@ -2277,11 +2278,10 @@ class VaultAddEditViewModel @AssistedInject constructor(
                     .data?.let {
                         viewModelScope.launch {
                             sendAction(
-                                VaultAddEditAction.Internal.DetermineContentStateResultReceive(
-                                    vaultAddEditState = state.determineContentState(
-                                        vaultData = it,
-                                        userData = action.userData,
-                                    ),
+                                state.determineContentState(
+                                    vaultData = it,
+                                    userData = action.userData,
+                                    isVaultDataLoaded = false,
                                 ),
                             )
                         }
@@ -2314,11 +2314,10 @@ class VaultAddEditViewModel @AssistedInject constructor(
                 -> {
                 viewModelScope.launch {
                     sendAction(
-                        VaultAddEditAction.Internal.DetermineContentStateResultReceive(
-                            vaultAddEditState = state.determineContentState(
-                                vaultData = vaultDataState.data,
-                                userData = action.userData,
-                            ),
+                        state.determineContentState(
+                            vaultData = vaultDataState.data,
+                            userData = action.userData,
+                            isVaultDataLoaded = vaultDataState is DataState.Loaded,
                         ),
                     )
                 }
@@ -2329,7 +2328,8 @@ class VaultAddEditViewModel @AssistedInject constructor(
     private suspend fun VaultAddEditState.determineContentState(
         vaultData: VaultData?,
         userData: UserState?,
-    ): VaultAddEditState {
+        isVaultDataLoaded: Boolean,
+    ): VaultAddEditAction.Internal.DetermineContentStateResultReceive {
         val internalVaultData = vaultData
             ?: VaultData(
                 decryptCipherListResult = DecryptCipherListResult(
@@ -2340,10 +2340,12 @@ class VaultAddEditViewModel @AssistedInject constructor(
                 folderViewList = emptyList(),
                 sendViewList = emptyList(),
             )
-        val isIndividualVaultDisabled = policyManager
+        val ownershipPolicies = policyManager
             .getActivePolicies(type = PolicyType.ORGANIZATION_DATA_OWNERSHIP)
-            .any()
-        return copy(
+        val isIndividualVaultDisabled = ownershipPolicies.any()
+        val ownershipPolicyOrgIds = ownershipPolicies.map { it.organizationId }.toSet()
+        var shouldMarkDefaultsApplied = false
+        val updatedState = copy(
             viewState = internalVaultData.decryptCipherListResult.successes
                 .find { it.id == vaultAddEditType.vaultItemId }
                 ?.let {
@@ -2392,6 +2394,30 @@ class VaultAddEditViewModel @AssistedInject constructor(
                         .collectionViewList
                         .canAssignToCollections(cipherView?.collectionIds)
 
+                    val writableCollections = internalVaultData
+                        .collectionViewList
+                        .filter { !it.readOnly }
+                    val isAddMode = cipherView == null && isAddItemMode
+                    val resolvedDefaults = if (isAddMode) {
+                        val enabledOrgIds = currentAccount
+                            .organizations
+                            .filter { it.isEnabled }
+                            .map { it.id }
+                            .toSet()
+                        settingsRepository.resolveDefaultItemOwnership(
+                            enabledOrgIds = enabledOrgIds,
+                            collections = writableCollections,
+                            shouldReset = isVaultDataLoaded,
+                        )
+                    } else {
+                        null to null
+                    }
+                    val canApplyDefaults =
+                        !hasAppliedDefaultOwnerAndCollection && !hasUserModifiedOwnership
+                    val shouldApplyDefaults = isAddMode && canApplyDefaults && vaultData != null
+                    val shouldPreserveSelection = isAddMode && !canApplyDefaults
+                    shouldMarkDefaultsApplied = shouldApplyDefaults && isVaultDataLoaded
+
                     // Derive the view state from the current Cipher for Edit mode
                     // or use the current state for Add
                     (cipherView
@@ -2409,21 +2435,102 @@ class VaultAddEditViewModel @AssistedInject constructor(
                         ?: viewState)
                         .appendFolderAndOwnerData(
                             folderViewList = internalVaultData.folderViewList,
-                            collectionViewList = internalVaultData
-                                .collectionViewList
-                                .filter { !it.readOnly },
+                            collectionViewList = writableCollections,
                             activeAccount = currentAccount,
                             isIndividualVaultDisabled = isIndividualVaultDisabled,
                             resourceManager = resourceManager,
                             isVfo1FoundationEnabled = state.isVfo1FoundationEnabled,
+                            defaultOrganizationId = resolvedDefaults.first.takeIf {
+                                shouldApplyDefaults
+                            },
+                            defaultCollectionId = resolvedDefaults.second.takeIf {
+                                shouldApplyDefaults
+                            },
+                            shouldApplyDefaults = shouldApplyDefaults,
+                            shouldPreserveSelection = shouldPreserveSelection,
+                            ownershipPolicyOrgIds = ownershipPolicyOrgIds,
                         )
                 },
+        )
+        return VaultAddEditAction.Internal.DetermineContentStateResultReceive(
+            vaultAddEditState = updatedState,
+            shouldMarkDefaultsApplied = shouldMarkDefaultsApplied,
+            wasOwnershipUserModified = hasUserModifiedOwnership,
         )
     }
 
     private fun handleDetermineContentStateResultReceive(
         action: VaultAddEditAction.Internal.DetermineContentStateResultReceive,
-    ) = mutableStateFlow.update { action.vaultAddEditState }
+    ) {
+        mutableStateFlow.update { currentState ->
+            val nextState = action.vaultAddEditState
+            val isStaleOverManualEdit =
+                currentState.hasUserModifiedOwnership && !action.wasOwnershipUserModified
+            val isStaleOverAppliedDefaults =
+                currentState.hasAppliedDefaultOwnerAndCollection &&
+                    !action.shouldMarkDefaultsApplied
+            val shouldPreserveCurrentOwnership = currentState.isAddItemMode &&
+                (isStaleOverManualEdit || isStaleOverAppliedDefaults)
+            val mergedViewState = if (shouldPreserveCurrentOwnership) {
+                mergePreservedOwnership(
+                    currentViewState = currentState.viewState,
+                    nextViewState = nextState.viewState,
+                )
+            } else {
+                nextState.viewState
+            }
+            nextState.copy(
+                viewState = mergedViewState,
+                hasUserModifiedOwnership = currentState.hasUserModifiedOwnership ||
+                    nextState.hasUserModifiedOwnership,
+                hasAppliedDefaultOwnerAndCollection =
+                    currentState.hasAppliedDefaultOwnerAndCollection ||
+                        action.shouldMarkDefaultsApplied,
+            )
+        }
+    }
+
+    private fun mergePreservedOwnership(
+        currentViewState: VaultAddEditState.ViewState,
+        nextViewState: VaultAddEditState.ViewState,
+    ): VaultAddEditState.ViewState {
+        val currentContent = currentViewState as? VaultAddEditState.ViewState.Content
+        val nextContent = nextViewState as? VaultAddEditState.ViewState.Content
+        if (currentContent == null || nextContent == null) return nextViewState
+
+        val preservedCollectionIdsByOwner = currentContent
+            .common
+            .availableOwners
+            .associate { owner ->
+                owner.id to owner.collections.filter { it.isSelected }.map { it.id }.toSet()
+            }
+        val mergedAvailableOwners = nextContent
+            .common
+            .availableOwners
+            .map { owner ->
+                val preservedIds = preservedCollectionIdsByOwner[owner.id].orEmpty()
+                owner.copy(
+                    collections = owner.collections.map { collection ->
+                        collection.copy(isSelected = collection.id in preservedIds)
+                    },
+                )
+            }
+            .toImmutableList()
+        val preservedOwnerId = currentContent
+            .common
+            .selectedOwnerId
+            ?.takeIf { id -> mergedAvailableOwners.any { it.id == id } }
+            ?: mergedAvailableOwners
+                .firstOrNull()
+                ?.id
+                .takeIf { nextContent.isIndividualVaultDisabled }
+        return nextContent.copy(
+            common = nextContent.common.copy(
+                selectedOwnerId = preservedOwnerId,
+                availableOwners = mergedAvailableOwners,
+            ),
+        )
+    }
 
     private fun handleVaultTotpCodeReceive(action: VaultAddEditAction.Internal.TotpCodeReceive) {
         when (val result = action.totpResult) {
@@ -2668,11 +2775,20 @@ class VaultAddEditViewModel @AssistedInject constructor(
     }
 
     private inline fun updateCommonContent(
+        markOwnershipModified: Boolean = false,
         crossinline block: (VaultAddEditState.ViewState.Content.Common) ->
         VaultAddEditState.ViewState.Content.Common,
     ) {
-        updateContent { currentContent ->
-            currentContent.copy(common = block(currentContent.common))
+        val currentViewState = state.viewState
+        val updatedContent = (currentViewState as? VaultAddEditState.ViewState.Content)
+            ?.let { currentContent -> currentContent.copy(common = block(currentContent.common)) }
+            ?: return
+        mutableStateFlow.update { currentState ->
+            currentState.copy(
+                viewState = updatedContent,
+                hasUserModifiedOwnership = currentState.hasUserModifiedOwnership ||
+                    markOwnershipModified,
+            )
         }
     }
 
@@ -2831,6 +2947,10 @@ private fun String.toExpirationMonth(): VaultCardExpirationMonth =
  * @property vaultAddEditType Indicates whether the VM is in add or edit mode.
  * @property viewState indicates what view state the screen is in.
  * @property dialog the state for the dialogs that can be displayed
+ * @property hasAppliedDefaultOwnerAndCollection Whether default owner and collection have been
+ * applied for the current add session after vault data finished loading.
+ * @property hasUserModifiedOwnership Whether the user has manually changed the owner or
+ * collection during the current add session.
  */
 @Parcelize
 data class VaultAddEditState(
@@ -2851,6 +2971,8 @@ data class VaultAddEditState(
     val isCardScannerEnabled: Boolean,
     val isVfo1FoundationEnabled: Boolean,
     val isDesktopAutoTypeEnabled: Boolean,
+    val hasAppliedDefaultOwnerAndCollection: Boolean = false,
+    val hasUserModifiedOwnership: Boolean = false,
 ) : Parcelable {
 
     /**
@@ -4529,9 +4651,16 @@ sealed class VaultAddEditAction {
 
         /**
          * Indicates that the vault add edit state has been updated on a background thread.
+         *
+         * @property vaultAddEditState The newly derived state snapshot.
+         * @property shouldMarkDefaultsApplied Whether defaults were applied from loaded vault data.
+         * @property wasOwnershipUserModified Whether ownership was already user-modified when the
+         * state snapshot began computing.
          */
         data class DetermineContentStateResultReceive(
             val vaultAddEditState: VaultAddEditState,
+            val shouldMarkDefaultsApplied: Boolean = false,
+            val wasOwnershipUserModified: Boolean = vaultAddEditState.hasUserModifiedOwnership,
         ) : Internal()
 
         /**

@@ -17,6 +17,7 @@ import com.bitwarden.vault.FieldType
 import com.bitwarden.vault.FieldView
 import com.bitwarden.vault.FolderView
 import com.bitwarden.vault.LoginUriView
+import com.x8bit.bitwarden.data.auth.repository.model.Organization
 import com.x8bit.bitwarden.data.auth.repository.model.UserState
 import com.x8bit.bitwarden.ui.platform.manager.resource.ResourceManager
 import com.x8bit.bitwarden.ui.vault.feature.addedit.VaultAddEditState
@@ -183,7 +184,7 @@ fun CipherView.toViewState(
 /**
  * Adds Folder and Owner data to [VaultAddEditState.ViewState].
  */
-@Suppress("LongParameterList")
+@Suppress("LongMethod", "LongParameterList")
 fun VaultAddEditState.ViewState.appendFolderAndOwnerData(
     folderViewList: List<FolderView>,
     collectionViewList: List<CollectionView>,
@@ -191,41 +192,72 @@ fun VaultAddEditState.ViewState.appendFolderAndOwnerData(
     isIndividualVaultDisabled: Boolean,
     resourceManager: ResourceManager,
     isVfo1FoundationEnabled: Boolean,
+    defaultOrganizationId: String? = null,
+    defaultCollectionId: String? = null,
+    shouldApplyDefaults: Boolean = false,
+    shouldPreserveSelection: Boolean = false,
+    ownershipPolicyOrgIds: Set<String> = emptySet(),
 ): VaultAddEditState.ViewState {
     return (this as? VaultAddEditState.ViewState.Content)?.let { currentContentState ->
+        val enabledOrganizations = activeAccount.organizations.filter { it.isEnabled }
+        val originalCipher = currentContentState.common.originalCipher
+        val eligibleOrganizations = if (originalCipher == null) {
+            enabledOrganizations.eligibleForOwnershipPolicy(
+                ownershipPolicyOrgIds = ownershipPolicyOrgIds,
+            )
+        } else {
+            enabledOrganizations
+        }
+        val defaults = DefaultOwnershipOptions(
+            defaultOrganizationId = defaultOrganizationId,
+            defaultCollectionId = defaultCollectionId,
+            shouldApplyDefaults = shouldApplyDefaults,
+            shouldPreserveSelection = shouldPreserveSelection,
+            ownershipPolicyOrgIds = ownershipPolicyOrgIds,
+        )
+        val resolvedSelectedOwnerId = resolveOwnerId(
+            common = currentContentState.common,
+            collectionViewList = collectionViewList,
+            activeAccount = activeAccount,
+            isIndividualVaultDisabled = isIndividualVaultDisabled,
+            defaults = defaults,
+        )
+        val resolvedSelectedCollectionId = if (originalCipher == null && !shouldPreserveSelection) {
+            resolveAddModeCollectionId(
+                contextualCollectionId = currentContentState.common.selectedCollectionId,
+                collectionViewList = collectionViewList,
+                effectiveOwnerId = resolvedSelectedOwnerId,
+                isIndividualVaultDisabled = isIndividualVaultDisabled,
+                defaults = defaults,
+            )
+        } else {
+            null
+        }
+        val preservedCollectionIds = if (shouldPreserveSelection) {
+            currentContentState.common.preservedCollectionIdsByOwner()
+        } else {
+            null
+        }
         currentContentState.copy(
             common = currentContentState.common.copy(
-                selectedFolderId = folderViewList.toSelectedFolderId(
-                    cipherView = currentContentState.common.originalCipher,
-                )
+                selectedFolderId = folderViewList.toSelectedFolderId(cipherView = originalCipher)
                     ?: currentContentState.common.selectedFolderId,
                 availableFolders = folderViewList.toAvailableFolders(
                     resourceManager = resourceManager,
                 ),
-                selectedOwnerId = activeAccount
-                    .toSelectedOwnerId(cipherView = currentContentState.common.originalCipher)
-                    ?: collectionViewList
-                        .firstOrNull { it.id == currentContentState.common.selectedCollectionId }
-                        ?.organizationId
-                    ?: collectionViewList
-                        .getDefaultCollectionViewOrNull(
-                            isIndividualVaultDisabled = isIndividualVaultDisabled,
-                        )
-                        ?.organizationId,
+                selectedOwnerId = resolvedSelectedOwnerId,
                 availableOwners = activeAccount.toAvailableOwners(
                     collectionViewList = collectionViewList,
-                    cipherView = currentContentState.common.originalCipher,
+                    cipherView = originalCipher,
                     isIndividualVaultDisabled = isIndividualVaultDisabled,
                     isVfo1FoundationEnabled = isVfo1FoundationEnabled,
-                    selectedCollectionId = currentContentState.common.selectedCollectionId
-                        ?: collectionViewList
-                            .getDefaultCollectionViewOrNull(
-                                isIndividualVaultDisabled = isIndividualVaultDisabled,
-                            )
-                            ?.id,
+                    selectedOwnerId = resolvedSelectedOwnerId,
+                    selectedCollectionId = resolvedSelectedCollectionId,
+                    preservedCollectionIdsByOwner = preservedCollectionIds,
+                    allowedOrganizationIds = eligibleOrganizations.map { it.id }.toSet(),
                 ),
                 isUnlockWithPasswordEnabled = activeAccount.hasMasterPassword,
-                hasOrganizations = activeAccount.organizations.isNotEmpty(),
+                hasOrganizations = eligibleOrganizations.isNotEmpty(),
             ),
         )
     } ?: this
@@ -295,17 +327,177 @@ fun List<FolderView>.toAvailableFolders(
             map { VaultAddEditState.Folder(name = it.name, id = it.id) },
         )
 
+private data class DefaultOwnershipOptions(
+    val defaultOrganizationId: String?,
+    val defaultCollectionId: String?,
+    val shouldApplyDefaults: Boolean,
+    val shouldPreserveSelection: Boolean,
+    val ownershipPolicyOrgIds: Set<String> = emptySet(),
+)
+
+private fun List<Organization>.eligibleForOwnershipPolicy(
+    ownershipPolicyOrgIds: Set<String>,
+): List<Organization> {
+    val policyOrgs = filter { it.id in ownershipPolicyOrgIds }
+    return if (policyOrgs.isNotEmpty()) policyOrgs else this
+}
+
+private fun VaultAddEditState.ViewState.Content.Common.preservedCollectionIdsByOwner():
+    Map<String?, Set<String>> =
+    availableOwners.associate { owner ->
+        owner.id to owner.collections.filter { it.isSelected }.map { it.id }.toSet()
+    }
+
+private fun resolveOwnerId(
+    common: VaultAddEditState.ViewState.Content.Common,
+    collectionViewList: List<CollectionView>,
+    activeAccount: UserState.Account,
+    isIndividualVaultDisabled: Boolean,
+    defaults: DefaultOwnershipOptions,
+): String? {
+    val enabledOrganizations = activeAccount.organizations.filter { it.isEnabled }
+    val eligibleOrganizations = enabledOrganizations.eligibleForOwnershipPolicy(
+        ownershipPolicyOrgIds = defaults.ownershipPolicyOrgIds,
+    )
+    val originalCipher = common.originalCipher
+    return when {
+        defaults.shouldPreserveSelection -> {
+            common
+                .selectedOwnerId
+                ?.takeIf { id -> eligibleOrganizations.any { it.id == id } }
+                ?: eligibleOrganizations.firstOrNull()?.id.takeIf { isIndividualVaultDisabled }
+        }
+
+        originalCipher != null -> {
+            activeAccount.toSelectedOwnerId(cipherView = originalCipher)
+                ?: resolvePolicyFallbackOwnerId(
+                    collectionViewList = collectionViewList,
+                    enabledOrganizations = enabledOrganizations,
+                    isIndividualVaultDisabled = isIndividualVaultDisabled,
+                )
+        }
+
+        else -> {
+            resolveAddModeOwnerId(
+                contextualCollectionId = common.selectedCollectionId,
+                collectionViewList = collectionViewList,
+                enabledOrganizations = eligibleOrganizations,
+                isIndividualVaultDisabled = isIndividualVaultDisabled,
+                defaults = defaults,
+            )
+        }
+    }
+}
+
+private fun resolvePolicyFallbackOwnerId(
+    collectionViewList: List<CollectionView>,
+    enabledOrganizations: List<Organization>,
+    isIndividualVaultDisabled: Boolean,
+): String? {
+    if (!isIndividualVaultDisabled) return null
+    val enabledOrgIds = enabledOrganizations.map { it.id }.toSet()
+    return collectionViewList
+        .filter { it.organizationId in enabledOrgIds }
+        .getDefaultCollectionViewOrNull(isIndividualVaultDisabled = true)
+        ?.organizationId
+        ?: enabledOrganizations.firstOrNull()?.id
+}
+
+private fun resolveAddModeOwnerId(
+    contextualCollectionId: String?,
+    collectionViewList: List<CollectionView>,
+    enabledOrganizations: List<Organization>,
+    isIndividualVaultDisabled: Boolean,
+    defaults: DefaultOwnershipOptions,
+): String? {
+    val contextualOrgId = contextualCollectionId
+        ?.let { id ->
+            collectionViewList.firstOrNull { it.id == id && !it.readOnly }?.organizationId
+        }
+        ?.takeIf { orgId -> enabledOrganizations.any { it.id == orgId } }
+    if (contextualOrgId != null) {
+        return contextualOrgId
+    }
+    if (defaults.shouldApplyDefaults && defaults.defaultOrganizationId != null) {
+        val validDefaultOrgId = defaults.defaultOrganizationId.takeIf { id ->
+            enabledOrganizations.any { it.id == id }
+        }
+        if (validDefaultOrgId != null) {
+            return validDefaultOrgId
+        }
+    }
+    return resolvePolicyFallbackOwnerId(
+        collectionViewList = collectionViewList,
+        enabledOrganizations = enabledOrganizations,
+        isIndividualVaultDisabled = isIndividualVaultDisabled,
+    )
+}
+
+private fun resolveAddModeCollectionId(
+    contextualCollectionId: String?,
+    collectionViewList: List<CollectionView>,
+    effectiveOwnerId: String?,
+    isIndividualVaultDisabled: Boolean,
+    defaults: DefaultOwnershipOptions,
+): String? {
+    val isValidContextual = contextualCollectionId != null &&
+        effectiveOwnerId != null &&
+        collectionViewList.any {
+            it.id == contextualCollectionId &&
+                it.organizationId == effectiveOwnerId &&
+                !it.readOnly
+        }
+    if (isValidContextual) {
+        return contextualCollectionId
+    }
+    if (defaults.shouldApplyDefaults && effectiveOwnerId != null) {
+        val writableOrgCollections = collectionViewList.filter {
+            !it.readOnly && it.organizationId == effectiveOwnerId && it.id != null
+        }
+        if (writableOrgCollections.size == 1) {
+            return writableOrgCollections.single().id
+        }
+        val validDefaultCollectionId = defaults.defaultCollectionId?.takeIf { id ->
+            writableOrgCollections.any { it.id == id }
+        }
+        if (validDefaultCollectionId != null) {
+            return validDefaultCollectionId
+        }
+    }
+    val scopedCollections = if (effectiveOwnerId != null) {
+        collectionViewList.filter { it.organizationId == effectiveOwnerId }
+    } else {
+        collectionViewList
+    }
+    val isPolicyOrg = defaults.ownershipPolicyOrgIds.isEmpty() ||
+        effectiveOwnerId in defaults.ownershipPolicyOrgIds
+    val shouldSelectPolicyDefaultCollection =
+        isIndividualVaultDisabled && effectiveOwnerId != null && isPolicyOrg
+    return scopedCollections
+        .getDefaultCollectionViewOrNull(
+            isIndividualVaultDisabled = shouldSelectPolicyDefaultCollection,
+        )
+        ?.id
+}
+
 private fun UserState.Account.toSelectedOwnerId(cipherView: CipherView?): String? =
     cipherView
         ?.organizationId
-        ?.takeIf { id -> id in organizations.map { it.id } }
+        ?.takeIf { id -> id in organizations.filter { it.isEnabled }.map { it.id } }
 
+@Suppress("LongParameterList")
 private fun UserState.Account.toAvailableOwners(
     collectionViewList: List<CollectionView>,
     cipherView: CipherView?,
     isIndividualVaultDisabled: Boolean,
     isVfo1FoundationEnabled: Boolean,
+    selectedOwnerId: String? = null,
     selectedCollectionId: String? = null,
+    preservedCollectionIdsByOwner: Map<String?, Set<String>>? = null,
+    allowedOrganizationIds: Set<String> = organizations
+        .filter { it.isEnabled }
+        .map { it.id }
+        .toSet(),
 ): ImmutableList<VaultAddEditState.Owner> =
     persistentListOfNotNull(
         VaultAddEditState
@@ -320,13 +512,15 @@ private fun UserState.Account.toAvailableOwners(
             )
             .takeUnless { isIndividualVaultDisabled },
         *organizations
-            .map {
+            .filter { it.isEnabled && it.id in allowedOrganizationIds }
+            .map { organization ->
+                val preservedIds = preservedCollectionIdsByOwner?.get(organization.id)
                 VaultAddEditState.Owner(
-                    name = it.name.asText(),
-                    id = it.id,
+                    name = organization.name.asText(),
+                    id = organization.id,
                     collections = collectionViewList
                         .filter { collection ->
-                            collection.organizationId == it.id &&
+                            collection.organizationId == organization.id &&
                                 collection.id != null
                         }
                         .map { collection ->
@@ -336,8 +530,13 @@ private fun UserState.Account.toAvailableOwners(
                                 isSelected = (cipherView
                                     ?.collectionIds
                                     ?.contains(collection.id))
-                                    ?: (selectedCollectionId != null &&
-                                        collection.id == selectedCollectionId),
+                                    ?: if (preservedCollectionIdsByOwner != null) {
+                                        collection.id in preservedIds.orEmpty()
+                                    } else {
+                                        selectedCollectionId != null &&
+                                            organization.id == selectedOwnerId &&
+                                            collection.id == selectedCollectionId
+                                    },
                                 isDefaultUserCollection =
                                     collection.type == CollectionType.DEFAULT_USER_COLLECTION,
                             )
