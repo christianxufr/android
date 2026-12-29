@@ -464,19 +464,26 @@ private fun resolveAddModeCollectionId(
             return validDefaultCollectionId
         }
     }
-    val scopedCollections = if (effectiveOwnerId != null) {
-        collectionViewList.filter { it.organizationId == effectiveOwnerId }
-    } else {
-        collectionViewList
-    }
-    val isPolicyOrg = defaults.ownershipPolicyOrgIds.isEmpty() ||
-        effectiveOwnerId in defaults.ownershipPolicyOrgIds
-    val shouldSelectPolicyDefaultCollection =
-        isIndividualVaultDisabled && effectiveOwnerId != null && isPolicyOrg
-    return scopedCollections
-        .getDefaultCollectionViewOrNull(
-            isIndividualVaultDisabled = shouldSelectPolicyDefaultCollection,
-        )
+    return resolvePolicyDefaultCollectionId(
+        collectionViewList = collectionViewList,
+        effectiveOwnerId = effectiveOwnerId,
+        isIndividualVaultDisabled = isIndividualVaultDisabled,
+        ownershipPolicyOrgIds = defaults.ownershipPolicyOrgIds,
+    )
+}
+
+private fun resolvePolicyDefaultCollectionId(
+    collectionViewList: List<CollectionView>,
+    effectiveOwnerId: String?,
+    isIndividualVaultDisabled: Boolean,
+    ownershipPolicyOrgIds: Set<String>,
+): String? {
+    if (!isIndividualVaultDisabled || effectiveOwnerId == null) return null
+    val isPolicyOrg = ownershipPolicyOrgIds.isEmpty() || effectiveOwnerId in ownershipPolicyOrgIds
+    if (!isPolicyOrg) return null
+    return collectionViewList
+        .filter { it.organizationId == effectiveOwnerId }
+        .getDefaultCollectionViewOrNull(isIndividualVaultDisabled = true)
         ?.id
 }
 

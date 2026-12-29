@@ -2397,26 +2397,14 @@ class VaultAddEditViewModel @AssistedInject constructor(
                     val writableCollections = internalVaultData
                         .collectionViewList
                         .filter { !it.readOnly }
-                    val isAddMode = cipherView == null && isAddItemMode
-                    val resolvedDefaults = if (isAddMode) {
-                        val enabledOrgIds = currentAccount
-                            .organizations
-                            .filter { it.isEnabled }
-                            .map { it.id }
-                            .toSet()
-                        settingsRepository.resolveDefaultItemOwnership(
-                            enabledOrgIds = enabledOrgIds,
-                            collections = writableCollections,
-                            shouldReset = isVaultDataLoaded,
-                        )
-                    } else {
-                        null to null
-                    }
-                    val canApplyDefaults =
-                        !hasAppliedDefaultOwnerAndCollection && !hasUserModifiedOwnership
-                    val shouldApplyDefaults = isAddMode && canApplyDefaults && vaultData != null
-                    val shouldPreserveSelection = isAddMode && !canApplyDefaults
-                    shouldMarkDefaultsApplied = shouldApplyDefaults && isVaultDataLoaded
+                    val defaultsResolution = resolveAddModeOwnershipDefaults(
+                        isAddMode = cipherView == null && isAddItemMode,
+                        currentAccount = currentAccount,
+                        writableCollections = writableCollections,
+                        hasVaultData = vaultData != null,
+                        isVaultDataLoaded = isVaultDataLoaded,
+                    )
+                    shouldMarkDefaultsApplied = defaultsResolution.shouldMarkDefaultsApplied
 
                     // Derive the view state from the current Cipher for Edit mode
                     // or use the current state for Add
@@ -2440,14 +2428,10 @@ class VaultAddEditViewModel @AssistedInject constructor(
                             isIndividualVaultDisabled = isIndividualVaultDisabled,
                             resourceManager = resourceManager,
                             isVfo1FoundationEnabled = state.isVfo1FoundationEnabled,
-                            defaultOrganizationId = resolvedDefaults.first.takeIf {
-                                shouldApplyDefaults
-                            },
-                            defaultCollectionId = resolvedDefaults.second.takeIf {
-                                shouldApplyDefaults
-                            },
-                            shouldApplyDefaults = shouldApplyDefaults,
-                            shouldPreserveSelection = shouldPreserveSelection,
+                            defaultOrganizationId = defaultsResolution.defaultOrganizationId,
+                            defaultCollectionId = defaultsResolution.defaultCollectionId,
+                            shouldApplyDefaults = defaultsResolution.shouldApplyDefaults,
+                            shouldPreserveSelection = defaultsResolution.shouldPreserveSelection,
                             ownershipPolicyOrgIds = ownershipPolicyOrgIds,
                         )
                 },
@@ -2458,6 +2442,46 @@ class VaultAddEditViewModel @AssistedInject constructor(
             wasOwnershipUserModified = hasUserModifiedOwnership,
         )
     }
+
+    private fun VaultAddEditState.resolveAddModeOwnershipDefaults(
+        isAddMode: Boolean,
+        currentAccount: UserState.Account,
+        writableCollections: List<CollectionView>,
+        hasVaultData: Boolean,
+        isVaultDataLoaded: Boolean,
+    ): AddModeDefaultsResolution {
+        val resolvedDefaults = if (isAddMode) {
+            val enabledOrgIds = currentAccount
+                .organizations
+                .filter { it.isEnabled }
+                .map { it.id }
+                .toSet()
+            settingsRepository.resolveDefaultItemOwnership(
+                enabledOrgIds = enabledOrgIds,
+                collections = writableCollections,
+                shouldReset = isVaultDataLoaded,
+            )
+        } else {
+            null to null
+        }
+        val canApplyDefaults = !hasAppliedDefaultOwnerAndCollection && !hasUserModifiedOwnership
+        val shouldApplyDefaults = isAddMode && canApplyDefaults && hasVaultData
+        return AddModeDefaultsResolution(
+            defaultOrganizationId = resolvedDefaults.first.takeIf { shouldApplyDefaults },
+            defaultCollectionId = resolvedDefaults.second.takeIf { shouldApplyDefaults },
+            shouldApplyDefaults = shouldApplyDefaults,
+            shouldPreserveSelection = isAddMode && !canApplyDefaults,
+            shouldMarkDefaultsApplied = shouldApplyDefaults && isVaultDataLoaded,
+        )
+    }
+
+    private data class AddModeDefaultsResolution(
+        val defaultOrganizationId: String?,
+        val defaultCollectionId: String?,
+        val shouldApplyDefaults: Boolean,
+        val shouldPreserveSelection: Boolean,
+        val shouldMarkDefaultsApplied: Boolean,
+    )
 
     private fun handleDetermineContentStateResultReceive(
         action: VaultAddEditAction.Internal.DetermineContentStateResultReceive,

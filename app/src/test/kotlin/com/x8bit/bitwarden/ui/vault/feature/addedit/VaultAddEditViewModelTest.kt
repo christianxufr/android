@@ -7292,7 +7292,8 @@ class VaultAddEditViewModelTest : BaseViewModelTest() {
         shouldClearSpecialCircumstance: Boolean = true,
         createCredentialRequest: CreateCredentialRequest? = null,
         hasPremium: Boolean = false,
-        hasAppliedDefaultOwnerAndCollection: Boolean = false,
+        hasAppliedDefaultOwnerAndCollection: Boolean =
+            vaultAddEditType is VaultAddEditType.AddItem,
         hasUserModifiedOwnership: Boolean = false,
     ): VaultAddEditState =
         VaultAddEditState(

@@ -42,6 +42,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
+@Suppress("LargeClass")
 class VaultSettingsViewModelTest : BaseViewModelTest() {
     private val buildInfoManager = mockk<BuildInfoManager> {
         every { isFdroid } returns false
